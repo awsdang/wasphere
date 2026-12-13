@@ -33,7 +33,15 @@ const STRIP_RESPONSE_HEADERS = new Set([
   'x-api-token',
 ]);
 
+// Only opening the connection to the WA server has to be quick. Its answer
+// can take a while: a send answers once the message went out, after the
+// session's human-like pause (random_delay_min_ms..max_ms, 4 to 12 s by
+// default) and its per-minute cap (up to a minute). The connect timeout used
+// to run until the answer arrived, so every send slower than 10 s came back
+// 502 although the WA server still delivered it, and callers logged a sent
+// message as failed. The answer gets 90 s, under Cloudflare's 100 s.
 const CONNECT_TIMEOUT_MS = 10_000;
+const RESPONSE_TIMEOUT_MS = 90_000;
 const READ_TIMEOUT_MS = 30_000;
 
 @Injectable()
@@ -145,6 +153,7 @@ export class ProxyService {
 
     await new Promise<void>((resolve) => {
       let connectTimer: ReturnType<typeof setTimeout> | null = null;
+      let responseTimer: ReturnType<typeof setTimeout> | null = null;
       let readTimer: ReturnType<typeof setTimeout> | null = null;
       let settled = false;
 
@@ -156,6 +165,7 @@ export class ProxyService {
         if (settled) return;
         settled = true;
         if (connectTimer) clearTimeout(connectTimer);
+        if (responseTimer) clearTimeout(responseTimer);
         if (readTimer) clearTimeout(readTimer);
         if (beforeEnd) beforeEnd();
         if (!res.writableEnded) res.end();
@@ -179,6 +189,10 @@ export class ProxyService {
         if (connectTimer) {
           clearTimeout(connectTimer);
           connectTimer = null;
+        }
+        if (responseTimer) {
+          clearTimeout(responseTimer);
+          responseTimer = null;
         }
 
         // Read timeout: from response reception until the body is fully read.
@@ -225,6 +239,33 @@ export class ProxyService {
           }
         });
       }, CONNECT_TIMEOUT_MS);
+
+      // Connected: stop the connect timer and give the answer its own, longer
+      // wait (see RESPONSE_TIMEOUT_MS).
+      const awaitResponse = () => {
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+        if (settled || responseTimer) return;
+        responseTimer = setTimeout(() => {
+          proxyReq.destroy();
+          finish(() => {
+            if (!res.headersSent) {
+              res.status(HttpStatus.GATEWAY_TIMEOUT).json({ error: 'WA_SERVER_TIMEOUT' });
+            }
+          });
+        }, RESPONSE_TIMEOUT_MS);
+      };
+
+      proxyReq.on('socket', (socket) => {
+        // A reused keep-alive socket is already connected; a new one is not yet.
+        if (socket.connecting) {
+          socket.once(isHttps ? 'secureConnect' : 'connect', awaitResponse);
+        } else {
+          awaitResponse();
+        }
+      });
 
       proxyReq.on('error', (err: NodeJS.ErrnoException) => {
         finish(() => {
